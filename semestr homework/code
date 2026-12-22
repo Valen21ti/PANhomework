@@ -1,1 +1,413 @@
+#define _USE_MATH_DEFINES
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include <iomanip>
+#include <fstream>
+#include <string>
+#include <sstream>
+#include <stdexcept>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+using namespace std;
+
+const double MASS_INIT   = 13900.0;   // взлётная масса, кг
+const double WING_S      = 70.0;      // площадь крыла, м^2
+const int    ENG_NUM     = 3;         // число двигателей
+const double ALT_START   = 300.0;     // начальная высота, м
+const double ALT_FINAL   = 4000.0;    // конечная высота, м
+const double SPD0_KMH    = 250.0;     // начальная скорость, км/ч
+const double SPDF_KMH    = 650.0;     // конечная скорость, км/ч
+const int    STEPS_GRID  = 15;        // число шагов 
+const double GRAV        = 9.81;
+const double KGF_TO_N    = 9.80665;
+const vector<double> REZHIMY_TYAGI = { 0.60, 0.70, 0.80, 0.90, 1.00 };
+
+// Запись таблицы в CSV
+struct ZapisCsv {
+    string put_fajla;
+    explicit ZapisCsv(const string& imya) : put_fajla(imya) {}
+
+    void zapisStroki(ofstream& potok, const vector<string>& yachejki) const {
+        for (size_t i = 0; i < yachejki.size(); ++i) {
+            potok << yachejki[i];
+            if (i + 1 < yachejki.size()) potok << ";";
+        }
+        potok << "\n";
+    }
+};
+
+struct Atmosfera {
+    vector<double> vysoty = { 0, 500, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000 };
+    vector<double> plotnosti = { 1.22500, 1.16727, 1.11166, 1.00655, 0.909254,
+                                 0.819347, 0.736429, 0.660111, 0.590018, 0.526783 };
+    vector<double> skorosti_zvuka = { 340.294, 338.370, 336.435, 332.532, 328.584,
+                                      324.589, 320.545, 316.452, 312.306, 308.105 };
+
+    double interpolyaciya(double h, const vector<double>& xs, const vector<double>& ys) const {
+        if (h <= xs.front()) return ys.front();
+        if (h >= xs.back())  return ys.back();
+        for (size_t k = 0; k + 1 < xs.size(); ++k) {
+            if (h >= xs[k] && h <= xs[k + 1]) {
+                double dolya = (h - xs[k]) / (xs[k + 1] - xs[k]);
+                return ys[k] + dolya * (ys[k + 1] - ys[k]);
+            }
+        }
+        return ys.back();
+    }
+
+    double plotnost(double h) const { return interpolyaciya(h, vysoty, plotnosti); }
+    double skorostZvuka(double h) const { return interpolyaciya(h, vysoty, skorosti_zvuka); }
+    double chisloMaha(double v_ms, double h) const { return v_ms / skorostZvuka(h); }
+};
+
+struct Dvigateli {
+    int kolvo;
+    explicit Dvigateli(int n) : kolvo(n) {}
+
+    double tyagaMaks(double h, double v_ms, const Atmosfera& atm) const {
+        double m_num = atm.chisloMaha(v_ms, h);
+        double p_zemlya = 1500.0, p_vysota = 850.0;
+        double h_norm = min(1.0, (h / 1000.0) / 5.0);
+        double p_odin = (p_zemlya + h_norm * (p_vysota - p_zemlya)) * (1.0 - 0.12 * max(0.0, m_num - 0.3));
+        return p_odin * KGF_TO_N * kolvo;
+    }
+
+    double rashodTopliva(double h, double v_ms, const Atmosfera& atm, double rezhim) const {
+        double m_num = atm.chisloMaha(v_ms, h);
+        double h_norm = min(1.0, (h / 1000.0) / 5.0);
+        double cp = (0.720 + h_norm * (0.840 - 0.720)) * (1.0 + 0.08 * max(0.0, m_num - 0.4));
+        double tyaga_kgs = tyagaMaks(h, v_ms, atm) / KGF_TO_N;
+
+        double popravka = 1.00;
+        if (rezhim <= 0.60) popravka = 1.12;
+        else if (rezhim <= 0.70) popravka = 1.08;
+        else if (rezhim <= 0.80) popravka = 1.04;
+        else if (rezhim <= 0.90) popravka = 1.02;
+
+        return tyaga_kgs * cp * popravka * rezhim / 3600.0;
+    }
+};
+
+
+struct Aerodinamika {
+    double ploshchad, cx0, k_ind, cy_a;
+    explicit Aerodinamika(double s) : ploshchad(s), cx0(0.026), k_ind(0.055), cy_a(5.1) {}
+
+    double koefPodem(double alfa) const { return cy_a * alfa; }
+    double koefSop(double alfa) const {
+        double cy = koefPodem(alfa);
+        return cx0 + k_ind * cy * cy;
+    }
+    double silaSop(double v_ms, double rho, double alfa) const {
+        return 0.5 * rho * v_ms * v_ms * ploshchad * koefSop(alfa);
+    }
+    double ugolAtaki(double v_ms, double rho, double massa) const {
+        double q = 0.5 * rho * v_ms * v_ms;
+        if (q * ploshchad < 1.0) return 0.0;
+        double a = (massa * GRAV / (q * ploshchad)) / cy_a;
+        return max(-0.05, min(0.28, a));
+    }
+};
+
+struct TochkaPuti {
+    int nomer = 0;
+    double vremya_s = 0.0;
+    double vysota_m = 0.0;
+    double skorost_kmh = 0.0;
+    double dt_s = 0.0;
+    double dtoplivo_kg = 0.0;
+    double massa_kg = 0.0;
+    double rezhim = 1.0;
+    double teta_deg = 0.0;
+    double alfa_deg = 0.0;
+    string manevr = "Start";
+};
+
+enum TipManevra { M_START, M_RAZGON, M_PODIEM, M_SMESHANNYJ };
+
+struct Uchastok {
+    double dt = 1e9;
+    double df = 1e9;
+    double teta_deg = 0.0;
+    double alfa_deg = 0.0;
+    double rezhim = 1.0;
+    bool goden = false;
+};
+
+string formatChisla(double val, int znaki = 2) {
+    ostringstream oss;
+    oss << fixed << setprecision(znaki) << val;
+    string stroka = oss.str();
+    for (char& ch : stroka) {
+        if (ch == '.') ch = ',';
+    }
+    return stroka;
+}
+
+class RaschetDP {
+    const Dvigateli& dvig;
+    const Aerodinamika& aero;
+    const Atmosfera& atm;
+
+    Uchastok schitatRazgon(double h, double v1, double v2, double massa, double rezhim) const {
+        Uchastok u;
+        if (v2 <= v1) return u;
+        double v_sred = 0.5 * (v1 + v2);
+        double rho = atm.plotnost(h);
+        double alfa = aero.ugolAtaki(v_sred, rho, massa);
+        double tyaga = dvig.tyagaMaks(h, v_sred, atm) * rezhim;
+        double sop = aero.silaSop(v_sred, rho, alfa);
+        double dv_dt = (tyaga * cos(alfa) - sop) / massa;
+        if (dv_dt < 0.05) return u;
+
+        u.dt = (v2 - v1) / dv_dt;
+        if (u.dt <= 0.0 || u.dt > 3000.0) return u;
+        u.df = dvig.rashodTopliva(h, v_sred, atm, rezhim) * u.dt;
+        u.alfa_deg = alfa * 180.0 / M_PI;
+        u.rezhim = rezhim;
+        u.goden = true;
+        return u;
+    }
+
+    Uchastok schitatPodiem(double h1, double h2, double v, double massa, double vy_maks, double rezhim) const {
+        Uchastok u;
+        if (h2 <= h1) return u;
+        double h_sred = 0.5 * (h1 + h2);
+        double rho = atm.plotnost(h_sred);
+        double alfa = aero.ugolAtaki(v, rho, massa);
+        double tyaga = dvig.tyagaMaks(h_sred, v, atm) * rezhim;
+        double sop = aero.silaSop(v, rho, alfa);
+        double izbytok = tyaga * cos(alfa) - sop;
+        if (izbytok <= 0.0) return u;
+
+        double sin_th = min(izbytok / (massa * GRAV), sin(15.0 * M_PI / 180.0));
+        double vy = min(v * sin_th, vy_maks);
+        if (vy < 0.5) return u;
+
+        u.dt = (h2 - h1) / vy;
+        if (u.dt <= 0.0 || u.dt > 3000.0) return u;
+        u.df = dvig.rashodTopliva(h_sred, v, atm, rezhim) * u.dt;
+        u.teta_deg = asin(sin_th) * 180.0 / M_PI;
+        u.alfa_deg = alfa * 180.0 / M_PI;
+        u.rezhim = rezhim;
+        u.goden = true;
+        return u;
+    }
+
+    Uchastok schitatSmeshannyj(double h1, double h2, double v1, double v2, double massa, double vy_maks, double rezhim) const {
+        Uchastok u;
+        double h_sred = 0.5 * (h1 + h2);
+        double v_sred = 0.5 * (v1 + v2);
+        double rho = atm.plotnost(h_sred);
+        double alfa = aero.ugolAtaki(v_sred, rho, massa);
+        double tyaga = dvig.tyagaMaks(h_sred, v_sred, atm) * rezhim;
+        double sop = aero.silaSop(v_sred, rho, alfa);
+        double izbytok = tyaga * cos(alfa) - sop;
+        if (izbytok <= 0.0) return u;
+
+        double sin_th = min(izbytok / (massa * GRAV), sin(15.0 * M_PI / 180.0));
+        double vy = min(v_sred * sin_th, vy_maks);
+        double dv_dt = (tyaga * cos(alfa) - sop) / massa;
+        if (vy < 0.3 || dv_dt < 0.05) return u;
+
+        u.dt = max((h2 - h1) / vy, (v2 - v1) / dv_dt);
+        if (u.dt <= 0.0 || u.dt > 3000.0) return u;
+        u.df = dvig.rashodTopliva(h_sred, v_sred, atm, rezhim) * u.dt;
+        u.teta_deg = asin(min(vy / v_sred, 1.0)) * 180.0 / M_PI;
+        u.alfa_deg = alfa * 180.0 / M_PI;
+        u.rezhim = rezhim;
+        u.goden = true;
+        return u;
+    }
+
+public:
+    RaschetDP(const Dvigateli& d, const Aerodinamika& a, const Atmosfera& at)
+        : dvig(d), aero(a), atm(at) {}
+
+    vector<TochkaPuti> najtiTraektoriyu(bool min_vremya, double& itog_vremya, double& itog_toplivo) const {
+        vector<TochkaPuti> itog;
+        double shag_h = (ALT_FINAL - ALT_START) / STEPS_GRID;
+        double shag_v = (SPDF_KMH - SPD0_KMH) / 3.6 / STEPS_GRID;
+
+        vector<double> uzly_h(STEPS_GRID + 1), uzly_v(STEPS_GRID + 1);
+        for (int i = 0; i <= STEPS_GRID; ++i) {
+            uzly_h[i] = ALT_START + i * shag_h;
+            uzly_v[i] = SPD0_KMH / 3.6 + i * shag_v;
+        }
+
+        struct Kletka {
+            double cena = 1e18;
+            double t = 0.0;
+            double f = 0.0;
+            int pred_i = -1;
+            int pred_j = -1;
+            TipManevra tip = M_START;
+            double teta = 0.0;
+            double alfa = 0.0;
+            double rezhim = 1.0;
+        };
+
+        vector<vector<Kletka>> setka(STEPS_GRID + 1, vector<Kletka>(STEPS_GRID + 1));
+        setka[0][0].cena = 0.0;
+        const double vy_predel = 18.0;
+
+        for (int i = 0; i <= STEPS_GRID; ++i) {
+            for (int j = 0; j <= STEPS_GRID; ++j) {
+                if (setka[i][j].cena >= 1e18) continue;
+                double massa = MASS_INIT - setka[i][j].f;
+
+                if (j < STEPS_GRID) {
+                    for (double r : REZHIMY_TYAGI) {
+                        Uchastok u = schitatRazgon(uzly_h[i], uzly_v[j], uzly_v[j + 1], massa, r);
+                        if (!u.goden) continue;
+                        double pribavka = min_vremya ? u.dt : u.df;
+                        if (setka[i][j].cena + pribavka < setka[i][j + 1].cena) {
+                            setka[i][j + 1] = { setka[i][j].cena + pribavka, setka[i][j].t + u.dt,
+                                                setka[i][j].f + u.df, i, j, M_RAZGON, 0.0, u.alfa_deg, r };
+                        }
+                    }
+                }
+                if (i < STEPS_GRID) {
+                    for (double r : REZHIMY_TYAGI) {
+                        Uchastok u = schitatPodiem(uzly_h[i], uzly_h[i + 1], uzly_v[j], massa, vy_predel, r);
+                        if (!u.goden) continue;
+                        double pribavka = min_vremya ? u.dt : u.df;
+                        if (setka[i][j].cena + pribavka < setka[i + 1][j].cena) {
+                            setka[i + 1][j] = { setka[i][j].cena + pribavka, setka[i][j].t + u.dt,
+                                                setka[i][j].f + u.df, i, j, M_PODIEM, u.teta_deg, u.alfa_deg, r };
+                        }
+                    }
+                }
+                if (i < STEPS_GRID && j < STEPS_GRID) {
+                    for (double r : REZHIMY_TYAGI) {
+                        Uchastok u = schitatSmeshannyj(uzly_h[i], uzly_h[i + 1], uzly_v[j], uzly_v[j + 1], massa, vy_predel, r);
+                        if (!u.goden) continue;
+                        double pribavka = min_vremya ? u.dt : u.df;
+                        if (setka[i][j].cena + pribavka < setka[i + 1][j + 1].cena) {
+                            setka[i + 1][j + 1] = { setka[i][j].cena + pribavka, setka[i][j].t + u.dt,
+                                                    setka[i][j].f + u.df, i, j, M_SMESHANNYJ, u.teta_deg, u.alfa_deg, r };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (setka[STEPS_GRID][STEPS_GRID].cena >= 1e18) {
+            throw runtime_error("Не удалось построить допустимую траекторию");
+        }
+
+        vector<TochkaPuti> obratno;
+        int ci = STEPS_GRID, cj = STEPS_GRID;
+        while (ci >= 0 && cj >= 0) {
+            const Kletka& tek = setka[ci][cj];
+            TochkaPuti tp;
+            tp.vysota_m = uzly_h[ci];
+            tp.skorost_kmh = uzly_v[cj] * 3.6;
+            tp.vremya_s = tek.t;
+            tp.massa_kg = MASS_INIT - tek.f;
+            tp.teta_deg = tek.teta;
+            tp.alfa_deg = tek.alfa;
+            tp.rezhim = tek.rezhim;
+
+            if (tek.pred_i < 0) {
+                tp.manevr = "Start";
+                tp.dt_s = 0.0;
+                tp.dtoplivo_kg = 0.0;
+            } else {
+                const Kletka& pred = setka[tek.pred_i][tek.pred_j];
+                tp.dt_s = tek.t - pred.t;
+                tp.dtoplivo_kg = tek.f - pred.f;
+                tp.manevr = (tek.tip == M_RAZGON) ? "Razgon" :
+                            (tek.tip == M_PODIEM) ? "Podiem" : "Combined";
+            }
+            obratno.push_back(tp);
+            if (tek.pred_i < 0) break;
+            int pi = tek.pred_i, pj = tek.pred_j;
+            ci = pi;
+            cj = pj;
+        }
+
+        reverse(obratno.begin(), obratno.end());
+        for (size_t k = 0; k < obratno.size(); ++k) {
+            obratno[k].nomer = static_cast<int>(k + 1);
+            itog.push_back(obratno[k]);
+        }
+
+        itog_vremya = setka[STEPS_GRID][STEPS_GRID].t;
+        itog_toplivo = setka[STEPS_GRID][STEPS_GRID].f;
+        return itog;
+    }
+};
+
+void sohranitCsv(const string& imya_fajla, const vector<TochkaPuti>& put) {
+    ofstream potok(imya_fajla);
+    if (!potok.is_open()) {
+        throw runtime_error("Не удалось открыть файл: " + imya_fajla);
+    }
+    ZapisCsv zapis(imya_fajla);
+    zapis.zapisStroki(potok, { "n", "t_s", "H_m", "V_kmh", "Maneuver", "dt_s", "dfuel_kg",
+                               "mass_kg", "thrust_mult", "teta_deg", "alfa_deg" });
+    for (const auto& p : put) {
+        zapis.zapisStroki(potok, {
+            to_string(p.nomer), formatChisla(p.vremya_s), formatChisla(p.vysota_m),
+            formatChisla(p.skorost_kmh), p.manevr, formatChisla(p.dt_s),
+            formatChisla(p.dtoplivo_kg), formatChisla(p.massa_kg), formatChisla(p.rezhim),
+            formatChisla(p.teta_deg), formatChisla(p.alfa_deg)
+        });
+    }
+    cout << "Файл сохранён: " << imya_fajla << "\n";
+}
+
+void pechatTablicy(const vector<TochkaPuti>& put, double itog_vremya, double itog_toplivo) {
+    cout << fixed << setprecision(2);
+    cout << setw(3) << "N" << setw(8) << "t, s" << setw(9) << "H, m"
+         << setw(10) << "V, km/h" << setw(12) << "Maneuver" << setw(8) << "dt, s"
+         << setw(10) << "dF, kg" << setw(11) << "mass, kg" << setw(8) << "mode"
+         << setw(9) << "teta" << setw(9) << "alfa" << "\n";
+    cout << string(100, '-') << "\n";
+    for (const auto& p : put) {
+        cout << setw(3) << p.nomer << setw(8) << p.vremya_s << setw(9) << p.vysota_m
+             << setw(10) << p.skorost_kmh << setw(12) << p.manevr << setw(8) << p.dt_s
+             << setw(10) << p.dtoplivo_kg << setw(11) << p.massa_kg << setw(8) << p.rezhim
+             << setw(9) << p.teta_deg << setw(9) << p.alfa_deg << "\n";
+    }
+    cout << string(100, '-') << "\n";
+    cout << "Время:    " << itog_vremya << " с (" << itog_vremya / 60.0 << " мин)\n";
+    cout << "Топливо:  " << itog_toplivo << " кг\n";
+    cout << "Финиш m:  " << (MASS_INIT - itog_toplivo) << " кг\n";
+}
+
+int main() {
+    setlocale(LC_ALL, "ru");
+    cout << "Вариант 3 (Як-40), m0 = " << MASS_INIT << " кг, S = " << WING_S << " м^2\n";
+    cout << "1 - минимум времени, 2 - минимум топлива: ";
+
+    int vybor = 0;
+    if (!(cin >> vybor) || (vybor != 1 && vybor != 2)) {
+        cerr << "Некорректный ввод\n";
+        return 1;
+    }
+
+    bool min_vremya = (vybor == 1);
+    Atmosfera atm;
+    Dvigateli dvig(ENG_NUM);
+    Aerodinamika aero(WING_S);
+    RaschetDP raschet(dvig, aero, atm);
+
+    try {
+        double itog_vremya = 0.0, itog_toplivo = 0.0;
+        vector<TochkaPuti> put = raschet.najtiTraektoriyu(min_vremya, itog_vremya, itog_toplivo);
+        string imya_csv = min_vremya ? "yak40_var3_time.csv" : "yak40_var3_fuel.csv";
+        sohranitCsv(imya_csv, put);
+        pechatTablicy(put, itog_vremya, itog_toplivo);
+    } catch (const exception& ex) {
+        cerr << "Ошибка: " << ex.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
